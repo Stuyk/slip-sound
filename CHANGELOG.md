@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.3.1
+
+### Fixed
+
+- MCP server now manages Streamable HTTP transports per session instead of sharing one stateful transport for the lifetime of the listener. Clients can cleanly terminate and reconnect, or reconnect after an unexpected exit (e.g. `terminate_on_close=False`), without receiving `HTTP 400` / `Invalid Request: Server already initialized`, while keeping bearer authentication, localhost Host/Origin checks, active session protection, and idle session cleanup intact.
+
 ## v2.3.0
 
 ### Added

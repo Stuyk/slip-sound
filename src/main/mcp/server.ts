@@ -13,6 +13,7 @@ import { createServer, IncomingMessage, ServerResponse, Server as HttpServer } f
 import { randomBytes, randomUUID } from 'crypto'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import { isAbsolute, join } from 'path'
 import { DEFAULT_PROCESSING, LIMITS, type ProcessingSettings } from '../../shared/processing'
@@ -110,7 +111,23 @@ export interface McpServerHandle {
   stop: () => Promise<void>
 }
 
+export interface McpServerOptions {
+  /** Idle sessions with no open connections are reaped after this duration (ms). Default: 30 minutes. */
+  sessionIdleTimeoutMs?: number
+  /** Maximum concurrent sessions before evicting the oldest idle session. Default: 32. */
+  maxSessions?: number
+}
+
+interface McpSession {
+  server: McpServer
+  transport: StreamableHTTPServerTransport
+  lastActivityAt: number
+  activeConnections: number
+}
+
 const HOST = '127.0.0.1'
+const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000
+const DEFAULT_MAX_SESSIONS = 32
 
 function buildMcpServer(deps: McpDeps): McpServer {
   const server = new McpServer({ name: 'slip-sound', version: '1.0.0' })
@@ -427,34 +444,104 @@ function isAllowedHost(host: string | undefined, port: number): boolean {
   return host === `${HOST}:${port}` || host === `localhost:${port}`
 }
 
-async function readBody(req: IncomingMessage): Promise<unknown> {
+type BodyResult = { ok: true; value: unknown } | { ok: false }
+
+async function readBody(req: IncomingMessage): Promise<BodyResult> {
   const chunks: Buffer[] = []
   for await (const chunk of req) {
     chunks.push(chunk as Buffer)
   }
-  if (chunks.length === 0) return undefined
+  if (chunks.length === 0) return { ok: true, value: undefined }
   const raw = Buffer.concat(chunks).toString('utf-8')
-  if (!raw) return undefined
+  if (!raw) return { ok: true, value: undefined }
   try {
-    return JSON.parse(raw)
+    return { ok: true, value: JSON.parse(raw) }
   } catch {
-    return undefined
+    return { ok: false }
   }
 }
 
-function sendJsonRpcError(res: ServerResponse, status: number, message: string): void {
-  res.writeHead(status, { 'Content-Type': 'application/json' }).end(
-    JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message }, id: null })
+function sendJsonRpcError(
+  res: ServerResponse,
+  status: number,
+  message: string,
+  code = -32000,
+  extraHeaders?: Record<string, string>
+): void {
+  res.writeHead(status, { 'Content-Type': 'application/json', ...extraHeaders }).end(
+    JSON.stringify({ jsonrpc: '2.0', error: { code, message }, id: null })
   )
 }
 
-export function startMcpServer(deps: McpDeps, preferredPort = 39457): Promise<McpServerHandle> {
-  const token = randomBytes(24).toString('hex')
-  const mcpServer = buildMcpServer(deps)
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID })
+function trackConnection(session: McpSession, res: ServerResponse): () => void {
+  session.activeConnections++
+  session.lastActivityAt = Date.now()
+  let released = false
+  const release = (): void => {
+    if (released) return
+    released = true
+    session.activeConnections = Math.max(0, session.activeConnections - 1)
+    session.lastActivityAt = Date.now()
+  }
+  res.once('close', release)
+  res.once('finish', release)
+  return release
+}
 
-  let connected = false
+export function startMcpServer(
+  deps: McpDeps,
+  preferredPort = 39457,
+  options?: McpServerOptions
+): Promise<McpServerHandle> {
+  const token = randomBytes(24).toString('hex')
+  const sessionIdleTimeoutMs = options?.sessionIdleTimeoutMs ?? DEFAULT_SESSION_IDLE_TIMEOUT_MS
+  const maxSessions = options?.maxSessions ?? DEFAULT_MAX_SESSIONS
+  const sessions = new Map<string, McpSession>()
+
+  let listening = false
+  let stopped = false
   let actualPort = preferredPort
+
+  const closeSession = async (id: string, session: McpSession): Promise<void> => {
+    if (sessions.get(id) === session) {
+      sessions.delete(id)
+    }
+    await session.transport.close().catch(() => {})
+    await session.server.close().catch(() => {})
+  }
+
+  const reapIdleSessions = async (now = Date.now()): Promise<void> => {
+    const expired: [string, McpSession][] = []
+    for (const [id, session] of sessions.entries()) {
+      if (session.activeConnections === 0 && now - session.lastActivityAt >= sessionIdleTimeoutMs) {
+        expired.push([id, session])
+      }
+    }
+    for (const [id, session] of expired) {
+      await closeSession(id, session)
+    }
+  }
+
+  const evictOldestIdleSession = async (): Promise<boolean> => {
+    let oldestId: string | undefined
+    let oldestSession: McpSession | undefined
+    for (const [id, session] of sessions.entries()) {
+      if (session.activeConnections > 0) continue
+      if (!oldestSession || session.lastActivityAt < oldestSession.lastActivityAt) {
+        oldestId = id
+        oldestSession = session
+      }
+    }
+    if (!oldestId || !oldestSession) return false
+    await closeSession(oldestId, oldestSession)
+    return true
+  }
+
+  const reaperIntervalMs = Math.max(50, Math.min(sessionIdleTimeoutMs, 60_000))
+  const reaperTimer = setInterval(() => {
+    void reapIdleSessions()
+  }, reaperIntervalMs)
+  reaperTimer.unref()
 
   const httpServer: HttpServer = createServer((req, res) => {
     void (async () => {
@@ -479,11 +566,110 @@ export function startMcpServer(deps: McpDeps, preferredPort = 39457): Promise<Mc
         sendJsonRpcError(res, 404, 'Not found')
         return
       }
+      if (stopped) {
+        sendJsonRpcError(res, 503, 'Service Unavailable: Server is shutting down')
+        return
+      }
 
+      const method = req.method
+      if (method !== 'POST' && method !== 'GET' && method !== 'DELETE') {
+        sendJsonRpcError(res, 405, 'Method not allowed.', -32000, { Allow: 'GET, POST, DELETE' })
+        return
+      }
+
+      const rawSessionId = req.headers['mcp-session-id']
+      if (Array.isArray(rawSessionId)) {
+        sendJsonRpcError(res, 400, 'Bad Request: Multiple Mcp-Session-Id headers')
+        return
+      }
+      const sessionId = rawSessionId && rawSessionId.length > 0 ? rawSessionId : undefined
+
+      let releaseConnection: (() => void) | undefined
       try {
-        const body = req.method === 'POST' ? await readBody(req) : undefined
-        await transport.handleRequest(req, res, body)
+        let body: unknown
+        if (method === 'POST') {
+          const parsed = await readBody(req)
+          if (!parsed.ok) {
+            sendJsonRpcError(res, 400, 'Parse error: Invalid JSON-RPC message', -32700)
+            return
+          }
+          body = parsed.value
+        }
+
+        if (sessionId) {
+          const session = sessions.get(sessionId)
+          if (!session) {
+            sendJsonRpcError(res, 404, 'Session not found', -32001)
+            return
+          }
+          releaseConnection = trackConnection(session, res)
+          await session.transport.handleRequest(req, res, body)
+          return
+        }
+
+        if (method !== 'POST') {
+          sendJsonRpcError(res, 400, 'Bad Request: Mcp-Session-Id header is required')
+          return
+        }
+
+        const messages = Array.isArray(body) ? body : [body]
+        const hasInitialize = body !== undefined && messages.some(isInitializeRequest)
+        if (!hasInitialize) {
+          sendJsonRpcError(res, 400, 'Bad Request: Mcp-Session-Id header is required')
+          return
+        }
+        if (messages.length > 1) {
+          sendJsonRpcError(res, 400, 'Invalid Request: Only one initialization request is allowed', -32600)
+          return
+        }
+
+        await reapIdleSessions()
+        if (sessions.size >= maxSessions) {
+          const evicted = await evictOldestIdleSession()
+          if (!evicted) {
+            sendJsonRpcError(res, 503, 'Service Unavailable: Too many active MCP sessions')
+            return
+          }
+        }
+
+        let initializedId: string | undefined
+        const sessionServer = buildMcpServer(deps)
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: randomUUID,
+          onsessioninitialized: (id) => {
+            initializedId = id
+            sessions.set(id, session)
+          },
+          onsessionclosed: (id) => {
+            if (sessions.get(id) === session) {
+              sessions.delete(id)
+            }
+          }
+        })
+        const session: McpSession = {
+          server: sessionServer,
+          transport,
+          lastActivityAt: Date.now(),
+          activeConnections: 0
+        }
+        transport.onclose = () => {
+          if (initializedId && sessions.get(initializedId) === session) {
+            sessions.delete(initializedId)
+          }
+        }
+
+        await sessionServer.connect(transport)
+        releaseConnection = trackConnection(session, res)
+        try {
+          await transport.handleRequest(req, res, body)
+        } finally {
+          if (!initializedId) {
+            await transport.close().catch(() => {})
+            await sessionServer.close().catch(() => {})
+          }
+        }
       } catch (err) {
+        releaseConnection?.()
         console.error('[mcp] request failed:', err)
         if (!res.headersSent) {
           sendJsonRpcError(res, 500, err instanceof Error ? err.message : 'Internal server error')
@@ -494,28 +680,36 @@ export function startMcpServer(deps: McpDeps, preferredPort = 39457): Promise<Mc
 
   return new Promise((resolve, reject) => {
     httpServer.on('error', (err: NodeJS.ErrnoException) => {
-      if (!connected) reject(err)
+      clearInterval(reaperTimer)
+      if (!listening) reject(err)
     })
 
-    httpServer.listen(preferredPort, HOST, async () => {
+    httpServer.listen(preferredPort, HOST, () => {
       const addr = httpServer.address()
       if (addr && typeof addr === 'object') actualPort = addr.port
+      listening = true
 
-      try {
-        await mcpServer.connect(transport)
-        connected = true
-        resolve({
-          port: actualPort,
-          token,
-          stop: async () => {
-            await transport.close()
-            await mcpServer.close()
-            await new Promise<void>((res) => httpServer.close(() => res()))
-          }
-        })
-      } catch (err) {
-        reject(err)
-      }
+      resolve({
+        port: actualPort,
+        token,
+        stop: async () => {
+          if (stopped) return
+          stopped = true
+          clearInterval(reaperTimer)
+          const active = [...sessions.entries()]
+          sessions.clear()
+          await Promise.all(
+            active.map(async ([, session]) => {
+              await session.transport.close().catch(() => {})
+              await session.server.close().catch(() => {})
+            })
+          )
+          await new Promise<void>((res) => {
+            httpServer.close(() => res())
+            httpServer.closeAllConnections?.()
+          })
+        }
+      })
     })
   })
 }
