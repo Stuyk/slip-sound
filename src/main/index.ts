@@ -11,6 +11,7 @@ import {
   openDatabase,
   searchSounds,
   countSounds,
+  isScanIncomplete,
   countMatchingSounds,
   getCategoryFacets,
   getFolderTree,
@@ -165,7 +166,9 @@ function openFolder(folder: string, sender: WebContents): { folder: string; coun
   currentFolder = folder
   addRecentFolder(folder)
   const count = countSounds(db)
-  if (count === 0) {
+  // Also resume a scan that was cut short (app closed or crashed mid-scan):
+  // files already written are skipped, so this only reads what's left.
+  if (count === 0 || isScanIncomplete(db)) {
     runReindex(sender)
     return { folder, count: countSounds(db) }
   }

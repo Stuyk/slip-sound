@@ -34,11 +34,17 @@ CREATE TABLE IF NOT EXISTS sounds (
     confidence REAL NOT NULL DEFAULT 0,
     matched_terms TEXT,
     favorite INTEGER NOT NULL DEFAULT 0,
-    category_manual INTEGER NOT NULL DEFAULT 0
+    category_manual INTEGER NOT NULL DEFAULT 0,
+    mtime_ms INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_duration ON sounds(duration);
 CREATE INDEX IF NOT EXISTS idx_channels ON sounds(channels);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
 `
 
 // These reference columns that may not exist yet on a pre-v2 database, so
@@ -126,6 +132,10 @@ function migrateIfNeeded(db: DatabaseSync, root: string): void {
   }
   if (!columnNames.has('folder')) {
     db.exec('ALTER TABLE sounds ADD COLUMN folder TEXT;')
+  }
+  // Left NULL on existing rows; the next reindex backfills it (see indexer.ts).
+  if (!columnNames.has('mtime_ms')) {
+    db.exec('ALTER TABLE sounds ADD COLUMN mtime_ms INTEGER;')
   }
 
   db.exec(CATEGORY_INDEXES)
@@ -221,6 +231,69 @@ export interface InsertableSound {
   confidence: number
   matched_terms: string[]
   folder: string
+  mtime_ms: number | null
+}
+
+// What a reindex needs to know about a file it indexed before, to decide
+// whether the file changed and to reuse its metadata without re-reading it.
+export interface IndexedFile {
+  filesize: number | null
+  mtime_ms: number | null
+  duration: number | null
+  channels: number | null
+  sample_rate: number | null
+  category: string
+  subcategory: string | null
+  confidence: number
+  category_manual: boolean
+}
+
+export function getIndexedFiles(db: DatabaseSync): Map<string, IndexedFile> {
+  const rows = db
+    .prepare(
+      `SELECT path, filesize, mtime_ms, duration, channels, sample_rate,
+              category, subcategory, confidence, category_manual
+       FROM sounds`
+    )
+    .all() as unknown as (Omit<IndexedFile, 'category_manual'> & {
+    path: string
+    category_manual: number
+  })[]
+  const out = new Map<string, IndexedFile>()
+  for (const r of rows) {
+    out.set(r.path, {
+      filesize: r.filesize,
+      mtime_ms: r.mtime_ms,
+      duration: r.duration,
+      channels: r.channels,
+      sample_rate: r.sample_rate,
+      category: r.category,
+      subcategory: r.subcategory,
+      confidence: r.confidence,
+      category_manual: r.category_manual === 1
+    })
+  }
+  return out
+}
+
+const SCAN_IN_PROGRESS_KEY = 'scan_in_progress'
+
+// Set while a reindex runs and cleared when it finishes. Rows are written in
+// batches as the scan goes, so if the app is closed or crashes mid-scan the
+// work done so far is kept, and this flag tells the next launch to resume.
+export function setScanInProgress(db: DatabaseSync, inProgress: boolean): void {
+  if (inProgress) {
+    db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(
+      SCAN_IN_PROGRESS_KEY,
+      String(Date.now())
+    )
+  } else {
+    db.prepare('DELETE FROM meta WHERE key = ?').run(SCAN_IN_PROGRESS_KEY)
+  }
+}
+
+export function isScanIncomplete(db: DatabaseSync): boolean {
+  return db.prepare('SELECT 1 FROM meta WHERE key = ?').get(SCAN_IN_PROGRESS_KEY) !== undefined
 }
 
 export function insertSounds(db: DatabaseSync, rows: InsertableSound[]): void {
@@ -232,8 +305,8 @@ export function insertSounds(db: DatabaseSync, rows: InsertableSound[]): void {
   // user manually assigned a category (category_manual=1), the classifier's
   // fresh guess on this reindex is discarded so their choice sticks.
   const stmt = db.prepare(
-    `INSERT INTO sounds (path, filename, duration, channels, sample_rate, filesize, category, subcategory, confidence, matched_terms, folder)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO sounds (path, filename, duration, channels, sample_rate, filesize, category, subcategory, confidence, matched_terms, folder, mtime_ms)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(path) DO UPDATE SET
        filename = excluded.filename,
        folder = excluded.folder,
@@ -241,6 +314,7 @@ export function insertSounds(db: DatabaseSync, rows: InsertableSound[]): void {
        channels = excluded.channels,
        sample_rate = excluded.sample_rate,
        filesize = excluded.filesize,
+       mtime_ms = excluded.mtime_ms,
        category = CASE WHEN sounds.category_manual = 1 THEN sounds.category ELSE excluded.category END,
        subcategory = CASE WHEN sounds.category_manual = 1 THEN sounds.subcategory ELSE excluded.subcategory END,
        confidence = CASE WHEN sounds.category_manual = 1 THEN sounds.confidence ELSE excluded.confidence END,
@@ -260,7 +334,8 @@ export function insertSounds(db: DatabaseSync, rows: InsertableSound[]): void {
         row.subcategory,
         row.confidence,
         JSON.stringify(row.matched_terms),
-        row.folder
+        row.folder,
+        row.mtime_ms
       )
     }
     db.exec('COMMIT')
