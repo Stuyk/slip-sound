@@ -175,6 +175,7 @@ export default function HelpModal(props: { isOpen: boolean; onClose: () => void 
           <div class="flex flex-col gap-1 text-md text-[var(--text-muted)] mt-1">
             <div><strong class="text-[var(--text-main)]">Direct Drop:</strong> Drag any selected row directly into Ableton, FL Studio, Reaper, Premiere, or File Explorer.</div>
             <div><strong class="text-[var(--text-main)]">Batch Drag:</strong> When multiple sounds are selected, dragging any one drags the full batch!</div>
+            <div><strong class="text-[var(--text-main)]">Slices:</strong> In the Slicer, drag a slice by the grip on its row, or use Drag N to drop every slice at once.</div>
           </div>
         </div>
 
