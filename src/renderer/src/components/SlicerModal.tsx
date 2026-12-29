@@ -2,6 +2,7 @@ import { For, JSX, Show, createEffect, createSignal, onCleanup, onMount } from '
 import {
   Download,
   Flag,
+  GripVertical,
   Maximize2,
   Pause,
   Play,
@@ -46,6 +47,7 @@ import {
   detectSlices,
   sortSlices
 } from '../slicer'
+import { startRenderedDrag } from '../dragExports'
 
 // Slices survive closing and reopening the slicer for the same file (per app session).
 const sessionSlices = new Map<string, Slice[]>()
@@ -63,6 +65,10 @@ const SLICE_COLORS = [
 const EDGE_HIT_PX = 6
 const DRAG_THRESHOLD_PX = 4
 const MIN_VIEW_SEC = 0.005
+// Up to this many slices are rendered for drag-out as soon as they settle; past
+// it, a slice is only rendered when its row is hovered (and "drag all" is off),
+// so an Auto-Detect on a long recording doesn't start hundreds of renders.
+const EAGER_DRAG_LIMIT = 50
 
 function sliceColor(index: number): string {
   return SLICE_COLORS[index % SLICE_COLORS.length]
@@ -425,6 +431,76 @@ function SlicerEditor(props: {
     props.onEffects(
       list.map((s, i) => ({ row: props.row, region: { start: s.start, end: s.end }, name: outputName(s, i) }))
     )
+  }
+
+  // ---- Drag-out ----
+  // Like the region chip in the main waveform: each slice is rendered into the
+  // render cache ahead of time, so its handle can start an OS drag at once.
+  // Renders are keyed by range, so trimming or moving a slice just prepares the
+  // new range (and moving it back reuses the earlier one).
+  type SliceRender = { path: string; key: string } | 'pending' | 'error'
+  const [renders, setRenders] = createSignal<ReadonlyMap<string, SliceRender>>(new Map())
+  const rangeKey = (s: Slice): string => `${s.start.toFixed(4)}-${s.end.toFixed(4)}`
+  const renderOf = (s: Slice): SliceRender | undefined => renders().get(rangeKey(s))
+  const dragReady = (s: Slice): boolean => typeof renderOf(s) === 'object'
+
+  function prepareDrag(s: Slice): void {
+    if (loading() || loadError()) return
+    const k = rangeKey(s)
+    const cur = renders().get(k)
+    if (cur === 'pending' || typeof cur === 'object') return
+    const store = (v: SliceRender): void => {
+      setRenders((m) => new Map(m).set(k, v))
+    }
+    store('pending')
+    window.api
+      .renderProcessed({ sourcePath: props.row.path, start: s.start, end: s.end })
+      .then((r) => store({ path: r.path, key: r.key }))
+      .catch(() => store('error'))
+  }
+
+  let prepareTimer: ReturnType<typeof setTimeout> | undefined
+  createEffect(() => {
+    const list = slices()
+    clearTimeout(prepareTimer)
+    if (loading() || loadError() || list.length > EAGER_DRAG_LIMIT) return
+    // Waits for edits to settle, so dragging an edge doesn't render every step.
+    prepareTimer = setTimeout(() => list.forEach(prepareDrag), 300)
+  })
+  onCleanup(() => clearTimeout(prepareTimer))
+
+  // The output name the slice would export with, plus part of the render key:
+  // the drag folder never overwrites a file, so the name must change with the audio.
+  const dragItem = (s: Slice, i: number): { path: string; name: string } | null => {
+    const r = renderOf(s)
+    if (typeof r !== 'object') return null
+    return { path: r.path, name: `${outputName(s, i)}_${r.key.slice(0, 6)}.wav` }
+  }
+
+  function onSliceDragStart(e: DragEvent, s: Slice, i: number): void {
+    e.preventDefault()
+    const item = dragItem(s, i)
+    if (item) startRenderedDrag([item])
+  }
+
+  // Every slice in one drag. Slices that failed to render are left out.
+  const dragAll = (): { items: Array<{ path: string; name: string }>; waiting: number } => {
+    const items: Array<{ path: string; name: string }> = []
+    let waiting = 0
+    slices().forEach((s, i) => {
+      const item = dragItem(s, i)
+      if (item) items.push(item)
+      else if (renderOf(s) !== 'error') waiting++
+    })
+    return { items, waiting }
+  }
+  const dragAllEnabled = (): boolean => slices().length > 0 && slices().length <= EAGER_DRAG_LIMIT
+  const dragAllReady = (): boolean =>
+    dragAllEnabled() && dragAll().waiting === 0 && dragAll().items.length > 0
+
+  function onDragAllStart(e: DragEvent): void {
+    e.preventDefault()
+    if (dragAllReady()) startRenderedDrag(dragAll().items)
   }
 
   // ---- Loading ----
@@ -1137,6 +1213,39 @@ function SlicerEditor(props: {
                 Effects…
               </Button>
             </Show>
+            <Show when={slices().length > 0}>
+              <div
+                id="slicer-drag-all"
+                draggable={dragAllReady()}
+                onDragStart={onDragAllStart}
+                class="h-8 px-3 flex items-center gap-1.5 rounded-[3px] border text-md font-medium whitespace-nowrap transition-colors"
+                classList={{
+                  'cursor-grab active:cursor-grabbing bg-[#1e2022] border-[#007acc]/60 text-[#f0f3f6] hover:bg-[#007acc]/20':
+                    dragAllReady(),
+                  'cursor-wait bg-[#1e2022] border-[#1c1d1f] text-[var(--text-muted)]':
+                    dragAllEnabled() && !dragAllReady(),
+                  'cursor-not-allowed bg-[#1e2022] border-[#1c1d1f] text-[var(--text-muted)] opacity-60':
+                    !dragAllEnabled()
+                }}
+                title={
+                  dragAllEnabled()
+                    ? 'Drag every slice straight into your DAW or editor. Copies are kept in the Drag Exports folder.'
+                    : `Too many slices to drag at once (over ${EAGER_DRAG_LIMIT}). Drag single slices from the list, or Export.`
+                }
+              >
+                <Show
+                  when={dragAllReady() || !dragAllEnabled()}
+                  fallback={<RefreshCw size={13} class="animate-spin" />}
+                >
+                  <GripVertical size={14} />
+                </Show>
+                {dragAllReady()
+                  ? `Drag ${dragAll().items.length}`
+                  : dragAllEnabled()
+                    ? `Preparing ${dragAll().items.length}/${slices().length}…`
+                    : 'Drag all'}
+              </div>
+            </Show>
             <Button
               id="slicer-export-btn"
               variant="primary"
@@ -1163,7 +1272,7 @@ function SlicerEditor(props: {
               </div>
             }
           >
-            <div class="grid grid-cols-[36px_minmax(200px,1fr)_120px_120px_80px_72px] gap-2 px-3 py-1.5 text-md text-[var(--text-muted)] border-b border-[var(--border-color)] sticky top-0 bg-[var(--bg-panel)]">
+            <div class="grid grid-cols-[52px_minmax(200px,1fr)_120px_120px_80px_72px] gap-2 px-3 py-1.5 text-md text-[var(--text-muted)] border-b border-[var(--border-color)] sticky top-0 bg-[var(--bg-panel)]">
               <span>#</span>
               <span>Output name</span>
               <span>Start</span>
@@ -1174,7 +1283,7 @@ function SlicerEditor(props: {
             <For each={slices()}>
               {(s, i) => (
                 <div
-                  class={`grid grid-cols-[36px_minmax(200px,1fr)_120px_120px_80px_72px] gap-2 items-center px-3 py-1 border-b border-white/5 last:border-b-0 cursor-pointer ${
+                  class={`grid grid-cols-[52px_minmax(200px,1fr)_120px_120px_80px_72px] gap-2 items-center px-3 py-1 border-b border-white/5 last:border-b-0 cursor-pointer ${
                     s.id === selectedId() ? 'bg-[#007acc]/15' : 'hover:bg-white/5'
                   }`}
                   onClick={() => {
@@ -1182,8 +1291,39 @@ function SlicerEditor(props: {
                     if (s.start < viewStart() || s.end > viewEnd()) zoomToSlice(s)
                   }}
                   onDblClick={() => playSlice(s)}
+                  onMouseEnter={() => prepareDrag(s)}
                 >
-                  <span class="font-mono text-md font-bold" style={{ color: sliceColor(i()) }}>
+                  <span
+                    class="flex items-center gap-1 h-7 font-mono text-md font-bold"
+                    classList={{
+                      'cursor-grab active:cursor-grabbing': dragReady(s),
+                      'cursor-wait': renderOf(s) === 'pending'
+                    }}
+                    style={{ color: sliceColor(i()) }}
+                    draggable={dragReady(s)}
+                    onDragStart={(e) => onSliceDragStart(e, s, i())}
+                    title={
+                      dragReady(s)
+                        ? 'Drag this slice into your DAW or editor. A copy is kept in the Drag Exports folder.'
+                        : renderOf(s) === 'error'
+                          ? 'Could not prepare this slice for drag. Hover again to retry.'
+                          : 'Preparing slice for drag…'
+                    }
+                  >
+                    <Show
+                      when={renderOf(s) !== 'pending'}
+                      fallback={
+                        <RefreshCw
+                          size={12}
+                          class="animate-spin text-[var(--text-muted)] shrink-0"
+                        />
+                      }
+                    >
+                      <GripVertical
+                        size={13}
+                        class={`shrink-0 text-[var(--text-muted)] ${dragReady(s) ? 'hover:text-white' : 'opacity-30'}`}
+                      />
+                    </Show>
                     {String(i() + 1).padStart(2, '0')}
                   </span>
                   <input
