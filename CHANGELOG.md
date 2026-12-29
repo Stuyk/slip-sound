@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.4.0
+
+### Added
+
+- Linked folders ([#6](https://github.com/Stuyk/slip-sound/pull/6)): junctions and symlinks inside a library folder are now followed (with a realpath-based cycle guard and broken-link handling), so a folder of links works as one combined library across drives.
+- Slicer drag-out ([#7](https://github.com/Stuyk/slip-sound/pull/7)): drag any slice straight into your DAW or editor from the grip handle on its row, or drag every slice at once with **Drag N**. Dropped files use the slice output names plus a short render key suffix, and copies are kept in the Drag Exports folder like region drags.
+
+### Changed
+
+- Incremental reindex ([#6](https://github.com/Stuyk/slip-sound/pull/6)): reindexing now skips files whose size and modification time are unchanged, only reading headers for new or modified files while still applying changed auto-categorization settings and preserving favorites and manual categories. Existing libraries upgrade automatically on their next reindex without re-reading unchanged files.
+- Batched writes and scan resume ([#6](https://github.com/Stuyk/slip-sound/pull/6)): large scans are now committed in batches of 1,000 files as they go. If the app closes or crashes mid-scan, opening the folder again resumes automatically and skips already-indexed files.
+
 ## v2.3.1
 
 ### Fixed
